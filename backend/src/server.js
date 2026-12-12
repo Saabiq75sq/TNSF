@@ -1,0 +1,1354 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import mongoose from 'mongoose';
+import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import multer from 'multer';
+import { z } from 'zod';
+import { config } from './config.js';
+import {
+  ACCOUNT_ROLES,
+  Article,
+  AuditLog,
+  CommunityPost,
+  Contest,
+  Issue,
+  JournalEntry,
+  LiveSession,
+  NotificationItem,
+  Opportunity,
+  PUBLIC_REGISTRATION_ROLES,
+  ScienceItem,
+  RevokedSession,
+  ShortVideo,
+  User,
+} from './models.js';
+import { recordAudit, requireAuth, requireRole } from './middleware.js';
+import { createScreening } from './screening.js';
+import { scanQuetext } from './quetext.js';
+import { checkSubmission, contentKey, manuscriptWordCount } from './submissionCheck.js';
+import { moderateFields, filterText } from './moderation.js';
+
+const incomingDir = path.join(config.uploadDir, '.incoming');
+fs.mkdirSync(incomingDir, { recursive: true });
+
+const videoExtensions = new Map([
+  ['video/mp4', '.mp4'], ['video/webm', '.webm'], ['video/ogg', '.ogv'],
+]);
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, incomingDir),
+    filename: (_req, file, cb) => cb(null, crypto.randomUUID() + videoExtensions.get(file.mimetype)),
+  }),
+  limits: { fileSize: 25 * 1024 * 1024, files: 1, fields: 12, fieldSize: 16384 },
+  fileFilter: (_req, file, cb) => videoExtensions.has(file.mimetype)
+    ? cb(null, true)
+    : cb(new Error('Unsupported file type')),
+});
+
+function memberName(req) {
+  return filterText(req.user.name).text || 'Member';
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', config.trustProxy);
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+
+const origins = [config.publicSiteUrl, config.adminSiteUrl].filter(Boolean);
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || origins.includes(origin)) return cb(null, true);
+      return cb(new Error('Origin not allowed by CORS'));
+    },
+  })
+);
+app.use(express.json({ limit: '2mb' }));
+app.use('/uploads', express.static(config.uploadDir));
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_req, res) =>
+    res.status(429).json({ error: 'Too many authentication attempts. Please try again in 15 minutes.' }),
+});
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
+
+function signToken(user) {
+  return jwt.sign(
+    { sub: String(user._id), role: user.role },
+    config.jwtSecret,
+    { jwtid: crypto.randomUUID(), expiresIn: config.jwtExpiresIn, issuer: 'tnsf-science-platform-api', audience: 'tnsf-platform' }
+  );
+}
+
+function voterKey(req) {
+  const ip = req.headers['x-forwarded-for'] || req.ip || 'local';
+  const ua = req.headers['user-agent'] || 'browser';
+  return crypto.createHash('sha256').update(`${ip}|${ua}`).digest('hex');
+}
+
+app.get('/', (_req, res) =>
+  res.json({ status: 'ok', service: 'tnsf-science-platform-api', api: '/api', version: '2.0.0' })
+);
+
+app.get('/api', (_req, res) =>
+  res.json({
+    status: 'ok',
+    service: 'tnsf-science-platform-api',
+    version: '2.0.0',
+    routes: [
+      'GET /api/health',
+      'POST /api/auth/register',
+      'POST /api/auth/login',
+      'POST /api/auth/logout',
+      'GET /api/auth/me',
+      'PATCH /api/auth/me',
+      'POST /api/auth/forgot-password',
+      'POST /api/auth/reset-password',
+      'POST /api/auth/verify-email',
+      'GET /api/articles',
+      'GET /api/articles/:slug',
+      'GET /api/issues',
+      'GET /api/science-feed',
+      'GET /api/opportunities',
+      'GET /api/journals',
+      'GET /api/live-sessions',
+      'POST /api/live-sessions/:id/register',
+      'GET /api/videos',
+      'POST /api/videos',
+      'POST /api/videos/:id/like',
+      'POST /api/videos/:id/share',
+      'POST /api/videos/:id/comments',
+      'POST /api/videos/:id/report',
+      'GET /api/contests',
+      'POST /api/contests/:id/vote',
+      'GET /api/community/posts',
+      'POST /api/community/posts',
+      'POST /api/community/posts/:id/like',
+      'POST /api/community/posts/:id/share',
+      'POST /api/community/posts/:id/comments',
+      'POST /api/community/posts/:id/report',
+      'GET /api/notifications',
+      'GET /api/admin/*',
+      'POST /api/screening/check',
+    ],
+  })
+);
+
+app.get('/api/health', (_req, res) =>
+  res.json({
+    status: 'ok',
+    service: 'tnsf-science-platform-api',
+    dbConnected: mongoose.connection.readyState === 1,
+    time: new Date().toISOString(),
+  })
+);
+
+// --- AUTHENTICATION (6 roles, non-privileged public signup, forgot/reset, verification) ---
+const registerSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  email: z.string().email().max(254),
+  password: z.string().min(8).max(200),
+  role: z.enum(['student', 'teacher', 'researcher', 'educationalist']).optional().default('student'),
+  institution: z.string().max(200).optional().default(''),
+  district: z.string().max(120).optional().default(''),
+  qualifications: z.string().max(500).optional().default(''),
+  bio: z.string().max(1000).optional().default(''),
+});
+
+app.post('/api/auth/register', moderateFields(['bio']), async (req, res, next) => {
+  try {
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid registration details', details: parsed.error.issues });
+    }
+    const email = parsed.data.email.toLowerCase();
+    if (await User.exists({ email })) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
+    // Strictly enforce non-privileged role on public registration
+    const safeRole = PUBLIC_REGISTRATION_ROLES.includes(parsed.data.role) ? parsed.data.role : 'student';
+    const rawVerifyToken = crypto.randomBytes(24).toString('hex');
+    const verifyHash = crypto.createHash('sha256').update(rawVerifyToken).digest('hex');
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+
+    const user = await User.create({
+      name: parsed.data.name,
+      email,
+      passwordHash,
+      role: safeRole,
+      active: true,
+      emailVerified: false,
+      emailVerificationTokenHash: verifyHash,
+      profileVerified: false,
+      institution: parsed.data.institution,
+      district: parsed.data.district,
+      qualifications: parsed.data.qualifications,
+      bio: parsed.data.bio,
+    });
+
+    await recordAudit(req, 'USER_REGISTERED', 'User', user._id, `Registered ${email} as ${safeRole}`);
+    const token = signToken(user);
+    res.status(201).json({
+      token,
+      user: {
+        id: String(user._id),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        emailVerified: user.emailVerified,
+        profileVerified: user.profileVerified,
+        institution: user.institution,
+        district: user.district,
+      },
+      verificationTokenPreview: config.nodeEnv !== 'production' ? rawVerifyToken : undefined,
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/verify-email', async (req, res, next) => {
+  try {
+    const rawToken = String(req.body?.token || '').trim();
+    if (!rawToken) return res.status(400).json({ error: 'Verification token is required' });
+    const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const user = await User.findOne({ emailVerificationTokenHash: hash });
+    if (!user) return res.status(400).json({ error: 'Invalid or expired verification token' });
+    user.emailVerified = true;
+    user.emailVerificationTokenHash = undefined;
+    await user.save();
+    res.json({ verified: true, message: 'Email address verified.' });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const parsed = z.object({ email: z.string().email().max(254), password: z.string().min(1).max(200) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Valid email and password are required' });
+    const user = await User.findOne({ email: parsed.data.email.toLowerCase() });
+    if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+    if (!user.active) {
+      return res.status(403).json({ error: 'This account has been suspended. Contact an administrator.' });
+    }
+    user.lastLoginAt = new Date();
+    await user.save();
+    const token = signToken(user);
+    res.json({
+      token,
+      user: {
+        id: String(user._id),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        emailVerified: user.emailVerified,
+        profileVerified: user.profileVerified,
+        institution: user.institution,
+        district: user.district,
+        bio: user.bio,
+      },
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/logout', requireAuth, async (req, res, next) => {
+  try {
+    await RevokedSession.updateOne({ _id: req.sessionDigest }, { $set: { expiresAt: req.sessionExpiresAt } }, { upsert: true });
+    await recordAudit(req, 'USER_LOGOUT', 'User', req.user._id, 'Session ended');
+    res.json({ loggedOut: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/auth/me', requireAuth, async (req, res, next) => {
+  try {
+    const fullUser = await User.findById(req.user._id).select(
+      '_id name email role active emailVerified profileVerified institution district bio qualifications researchAreas lastLoginAt createdAt'
+    );
+    res.json({ user: fullUser });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.patch('/api/auth/me', requireAuth, moderateFields(['bio']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(120).optional(),
+        institution: z.string().max(200).optional(),
+        district: z.string().max(120).optional(),
+        bio: z.string().max(1000).optional(),
+        qualifications: z.string().max(500).optional(),
+        researchAreas: z.array(z.string().trim().max(80)).max(15).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid profile update', details: parsed.error.issues });
+    const updated = await User.findByIdAndUpdate(req.user._id, parsed.data, { new: true }).select(
+      '_id name email role active emailVerified profileVerified institution district bio qualifications researchAreas'
+    );
+    res.json({ user: updated });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req, res, next) => {
+  try {
+    const email = String(req.body?.email || '').toLowerCase().trim();
+    if (!email) return res.status(400).json({ error: 'Email is required' });
+    const user = await User.findOne({ email });
+    let resetTokenPreview;
+    if (user) {
+      const rawReset = crypto.randomBytes(24).toString('hex');
+      user.resetPasswordTokenHash = crypto.createHash('sha256').update(rawReset).digest('hex');
+      user.resetPasswordExpiresAt = new Date(Date.now() + 60 * 60 * 1000);
+      await user.save();
+      if (config.nodeEnv !== 'production') resetTokenPreview = rawReset;
+    }
+    res.json({
+      message: 'If an account exists for that email, password reset instructions have been issued.',
+      resetTokenPreview,
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({ token: z.string().min(8), newPassword: z.string().min(8).max(200) })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Valid reset token and new password (8+ chars) required' });
+    const hash = crypto.createHash('sha256').update(parsed.data.token.trim()).digest('hex');
+    const user = await User.findOne({
+      resetPasswordTokenHash: hash,
+      resetPasswordExpiresAt: { $gt: new Date() },
+    }).select('+resetPasswordTokenHash +resetPasswordExpiresAt');
+    if (!user) return res.status(400).json({ error: 'Invalid or expired reset token' });
+    user.passwordHash = await bcrypt.hash(parsed.data.newPassword, 12);
+    user.resetPasswordTokenHash = undefined;
+    user.resetPasswordExpiresAt = undefined;
+    await user.save();
+    await recordAudit(req, 'PASSWORD_RESET', 'User', user._id, `Reset password for ${user.email}`);
+    res.json({ reset: true, message: 'Password updated. You can now sign in.' });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --- PUBLIC ARTICLES & ISSUES ---
+app.get('/api/articles', async (req, res, next) => {
+  try {
+    const page = Math.max(1, Math.min(10000, Number(req.query.page) || 1));
+    const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 12));
+    const filter = { status: 'published' };
+    if (req.query.q) filter.$text = { $search: String(req.query.q).slice(0, 100) };
+    if (req.query.category) filter.category = String(req.query.category).slice(0, 100);
+    if (req.query.year && /^\d{4}$/.test(String(req.query.year))) {
+      const start = new Date(`${req.query.year}-01-01T00:00:00Z`);
+      const end = new Date(`${Number(req.query.year) + 1}-01-01T00:00:00Z`);
+      filter.publishedAt = { $gte: start, $lt: end };
+    }
+    const [items, total] = await Promise.all([
+      Article.find(filter)
+        .select('-fullText')
+        .populate({ path: 'issue', select: 'title magazine volume issueNumber year' })
+        .sort({ publishedAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Article.countDocuments(filter),
+    ]);
+    res.json({ items, page, limit, total, pages: Math.ceil(total / limit) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const journalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 10, keyGenerator: req => String(req.user._id),
+  message: { error: 'Too many journal submissions. Try again in 15 minutes.' },
+});
+app.post('/api/articles', requireAuth, journalLimiter, async (req, res, next) => {
+  try {
+    const parsed = z.object({
+      title: z.string().trim().min(4).max(300),
+      abstract: z.string().trim().min(20).max(10000),
+      fullText: z.string().trim().min(1).max(100000),
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Enter a title (4–300 characters), abstract (20–10,000 characters) and manuscript (up to 100,000 characters).' });
+    const data = parsed.data;
+    if (manuscriptWordCount(data.fullText) < 40) return res.status(422).json({ error: 'Enter at least 40 words in the manuscript.' });
+    const problem = await checkSubmission(data, ['title', 'abstract', 'fullText']);
+    if (problem) return res.status(422).json({ error: problem });
+    const report = await scanQuetext({ owner: String(req.user._id), title: data.title, text: data.abstract + '\n\n' + data.fullText });
+    if (report.status === 'pending') return res.status(409).json({ error: 'Quetext is processing this report. Wait ten seconds and select Check and publish again to resume it.' });
+    if (report.status === 'too_long') return res.status(422).json({ error: 'Quetext accepts up to 50,000 words per scan.' });
+    if (report.status === 'match') return res.status(422).json({
+      error: report.phrase ? 'Quetext found matching text: “' + report.phrase + '”.' : 'Quetext reported text overlap. Please review the manuscript.',
+      sourceUrl: report.url,
+    });
+    if (report.status !== 'clear') return res.status(503).json({ error: 'Quetext check unavailable. Publication is on hold. Check the account key or word quota and retry.' });
+    const article = await Article.create({
+      ...data, slug: 'journal-' + crypto.randomUUID(), status: 'published', memberPublication: true,
+      publishedAt: new Date(), createdBy: req.user._id, authors: [{ name: memberName(req) }],
+      submissionKey: contentKey(data.fullText),
+    });
+    res.status(201).json({ slug: article.slug, message: 'Journal article published.' });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/articles/:slug', async (req, res, next) => {
+  try {
+    const article = await Article.findOne({ slug: req.params.slug, status: 'published' })
+      .select('+fullText')
+      .populate('issue')
+      .lean();
+    if (!article) return res.status(404).json({ error: 'Article not found' });
+    if (!article.memberPublication) delete article.fullText;
+    res.json({ article });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/issues', async (req, res, next) => {
+  try {
+    const filter = { status: 'published' };
+    if (req.query.magazine) filter.magazine = String(req.query.magazine).slice(0, 120);
+    const items = await Issue.find(filter).sort({ year: -1, volume: -1, issueNumber: -1 }).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --- LIVE SCIENCE FEED, JOBS/EXAMS, JOURNALS, LIVE SESSIONS, VIDEOS, CONTESTS, COMMUNITY, NOTIFICATIONS ---
+app.get('/api/science-feed', async (req, res, next) => {
+  try {
+    const filter = {};
+    if (req.query.category && req.query.category !== 'All') {
+      filter.category = String(req.query.category).slice(0, 100);
+    }
+    if (req.query.q) {
+      const rx = new RegExp(String(req.query.q).slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [{ title: rx }, { summary: rx }, { publisher: rx }];
+    }
+    const items = await ScienceItem.find(filter).sort({ publishedAt: -1, _id: -1 }).limit(50).lean();
+    const categories = ['Space & Astronomy', 'AI & Technology', 'Physics', 'Chemistry', 'Biology', 'Environment', 'Experiments', 'Research'];
+    const disciplineCounts = Object.fromEntries(
+      await Promise.all(categories.map(async (cat) => [cat, await ScienceItem.countDocuments({ category: cat })]))
+    );
+    const totalArticles = await Article.countDocuments({ status: 'published' });
+    const totalJournals = await JournalEntry.countDocuments();
+    res.json({
+      items,
+      stats: {
+        totalFeedItems: await ScienceItem.countDocuments(),
+        publishedArticles: totalArticles,
+        indexedJournals: totalJournals,
+        disciplineCounts,
+      },
+      externalFeedConfigured: Boolean(config.newsApiUrl),
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/opportunities', async (req, res, next) => {
+  try {
+    const filter = {};
+    if (req.query.type && req.query.type !== 'All') filter.type = String(req.query.type).slice(0, 100);
+    if (req.query.q) {
+      const rx = new RegExp(String(req.query.q).slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [{ title: rx }, { organization: rx }, { eligibility: rx }, { location: rx }];
+    }
+    const items = await Opportunity.find(filter).sort({ deadline: 1, _id: -1 }).limit(100).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/journals', async (req, res, next) => {
+  try {
+    const filter = {};
+    if (req.query.scope && req.query.scope !== 'All') filter.scope = String(req.query.scope).slice(0, 100);
+    if (req.query.q) {
+      const rx = new RegExp(String(req.query.q).slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [{ name: rx }, { publisher: rx }, { discipline: rx }];
+    }
+    const items = await JournalEntry.find(filter).sort({ name: 1 }).limit(100).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/live-sessions', async (_req, res, next) => {
+  try {
+    const items = await LiveSession.find().sort({ scheduledAt: 1 }).limit(50).lean();
+    res.json({ items: items.map(({ registeredAttendees, ...session }) => ({ ...session, attendeeCount: registeredAttendees?.length || 0 })) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/live-sessions/:id/register', requireAuth, async (req, res, next) => {
+  try {
+    const { name, email, role } = req.user;
+    const session = await LiveSession.findByIdAndUpdate(
+      req.params.id,
+      { $push: { registeredAttendees: { name, email, role } } },
+      { new: true }
+    ).lean();
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    res.json({ registered: true, attendeeCount: session.registeredAttendees?.length || 1 });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/videos', async (req, res, next) => {
+  try {
+    const filter = { moderationStatus: 'approved' };
+    if (req.query.category && req.query.category !== 'All') filter.category = String(req.query.category).slice(0, 100);
+    const items = await ShortVideo.find(filter).sort({ createdAt: -1 }).limit(60).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/videos', requireAuth, upload.single('videoFile'), async (req, res, next) => {
+  let saved = false;
+  try {
+    const title = String(req.body?.title || '').trim();
+    const description = String(req.body?.description || '').trim();
+    const category = String(req.body?.category || 'Physics').trim();
+    const creatorName = memberName(req);
+    const creatorRole = req.user.role;
+    const contestId = req.body?.contestId && /^[a-f\d]{24}$/i.test(req.body.contestId) ? req.body.contestId : null;
+
+    let videoUrl = String(req.body?.videoUrl || '').trim();
+    let storageMode = 'external_url';
+    if (req.file) {
+      videoUrl = `/uploads/${req.file.filename}`;
+      storageMode = 'uploaded_file';
+    }
+    if (!req.file && !z.string().url().regex(/^https?:\/\//i).safeParse(videoUrl).success) {
+      return res.status(400).json({ error: 'Upload a video or enter a valid HTTP or HTTPS video URL.' });
+    }
+    if (!title || title.length < 3 || !creatorName || !videoUrl) {
+      return res.status(400).json({ error: 'Title, creator name, and either a video upload or video URL are required' });
+    }
+    if (title.length > 200 || description.length > 2000 || category.length > 100) return res.status(400).json({ error: 'Video title, description or category is too long.' });
+    const problem = await checkSubmission({ title, description, category }, ['title', 'description']);
+    if (problem) return res.status(422).json({ error: problem });
+    if (req.file) {
+      const destination = path.join(config.uploadDir, req.file.filename);
+      await fs.promises.rename(req.file.path, destination);
+      req.file.path = destination;
+    }
+    const created = await ShortVideo.create({
+      submissionKey: contentKey(title + ' ' + description),
+      title,
+      description,
+      category,
+      creatorId: req.user._id,
+      creatorName,
+      creatorRole,
+      videoUrl,
+      storageMode,
+      contestId,
+      moderationStatus: 'approved',
+    });
+    saved = true;
+    res.status(201).json({
+      video: created,
+      message: 'Video published.',
+    });
+  } catch (e) {
+    next(e);
+  } finally {
+    if (req.file && !saved) await fs.promises.rm(req.file.path, { force: true }).catch(console.error);
+  }
+});
+
+app.post('/api/videos/:id/like', requireAuth, async (req, res, next) => {
+  try {
+    const video = await ShortVideo.findByIdAndUpdate(req.params.id, { $inc: { likesCount: 1 } }, { new: true }).lean();
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    res.json({ likesCount: video.likesCount });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/videos/:id/share', requireAuth, async (req, res, next) => {
+  try {
+    const video = await ShortVideo.findByIdAndUpdate(req.params.id, { $inc: { sharesCount: 1 } }, { new: true }).lean();
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    res.json({ sharesCount: video.sharesCount });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/videos/:id/comments', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        body: z.string().trim().min(1).max(2000),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Comment author and text are required' });
+    const problem = await checkSubmission(parsed.data, ['body']);
+    if (problem) return res.status(422).json({ error: problem });
+    const video = await ShortVideo.findByIdAndUpdate(
+      req.params.id,
+      { $push: { comments: { ...parsed.data, authorName: memberName(req), authorRole: req.user.role } } },
+      { new: true }
+    ).lean();
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    res.status(201).json({ comments: video.comments });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/videos/:id/report', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        reason: z.string().trim().min(3).max(500),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Report reason is required' });
+    const video = await ShortVideo.findByIdAndUpdate(
+      req.params.id,
+      { $push: { reports: { ...parsed.data, reportedByName: memberName(req) } } },
+      { new: true }
+    ).lean();
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    res.status(201).json({ reported: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/contests', async (_req, res, next) => {
+  try {
+    const contests = await Contest.find().populate('winnerSubmissionId', 'title creatorName votesCount').sort({ deadline: -1 }).lean();
+    const submissions = await ShortVideo.find({ contestId: { $ne: null }, moderationStatus: 'approved' })
+      .sort({ votesCount: -1, createdAt: -1 })
+      .lean();
+    res.json({ contests, submissions });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/contests/:id/vote', requireAuth, async (req, res, next) => {
+  try {
+    const submissionId = String(req.body?.submissionId || '');
+    if (!/^[a-f\d]{24}$/i.test(submissionId)) {
+      return res.status(400).json({ error: 'Valid submissionId is required' });
+    }
+    const contest = await Contest.findById(req.params.id);
+    if (!contest) return res.status(404).json({ error: 'Contest not found' });
+    if (contest.status !== 'open') return res.status(400).json({ error: 'Voting is closed for this contest' });
+
+    const fp = voterKey(req);
+    if (contest.voterFingerprints.includes(fp)) {
+      return res.status(429).json({ error: 'Duplicate vote detected from this browser/network for this contest.' });
+    }
+    const video = await ShortVideo.findOneAndUpdate(
+      { _id: submissionId, contestId: contest._id },
+      { $inc: { votesCount: 1 } },
+      { new: true }
+    );
+    if (!video) return res.status(404).json({ error: 'Contest video submission not found' });
+    contest.voterFingerprints.push(fp);
+    await contest.save();
+    res.json({ voted: true, submissionId: String(video._id), votesCount: video.votesCount });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --- COMMUNITY POSTS & VERIFICATION ---
+app.get('/api/community/posts', async (req, res, next) => {
+  try {
+    const filter = { moderationStatus: 'approved' };
+    if (req.query.topic && req.query.topic !== 'All') filter.topic = String(req.query.topic).slice(0, 80);
+    const items = await CommunityPost.find(filter).sort({ createdAt: -1 }).limit(60).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/community/posts', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(4).max(240),
+        body: z.string().trim().min(10).max(8000),
+        topic: z.string().max(80).optional().default('General Science'),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Title and body (min 10 chars) are required' });
+
+    const authorName = memberName(req);
+    const authorRole = req.user.role;
+    const isStaff = req.user && ['admin', 'super_admin', 'editor'].includes(req.user.role);
+
+    const problem = await checkSubmission(parsed.data, ['title', 'body']);
+    if (problem) return res.status(422).json({ error: problem });
+    const post = await CommunityPost.create({
+      submissionKey: contentKey(parsed.data.body),
+      title: parsed.data.title,
+      body: parsed.data.body,
+      topic: parsed.data.topic,
+      authorId: req.user._id,
+      authorName,
+      authorRole,
+      authorVerified: Boolean(req.user?.profileVerified || isStaff),
+      moderationStatus: 'approved',
+    });
+
+    res.status(201).json({
+      post,
+      message: 'Post published.',
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/community/posts/:id/like', requireAuth, async (req, res, next) => {
+  try {
+    const key = voterKey(req);
+    const post = await CommunityPost.findById(req.params.id);
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    const idx = post.likes.indexOf(key);
+    if (idx >= 0) post.likes.splice(idx, 1);
+    else post.likes.push(key);
+    await post.save();
+    res.json({ likesCount: post.likes.length });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/community/posts/:id/share', requireAuth, async (req, res, next) => {
+  try {
+    const post = await CommunityPost.findByIdAndUpdate(req.params.id, { $inc: { sharesCount: 1 } }, { new: true }).lean();
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    res.json({ sharesCount: post.sharesCount });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/community/posts/:id/comments', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        body: z.string().trim().min(1).max(2000),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Author name and comment text are required' });
+    const problem = await checkSubmission(parsed.data, ['body']);
+    if (problem) return res.status(422).json({ error: problem });
+    const post = await CommunityPost.findByIdAndUpdate(
+      req.params.id,
+      { $push: { comments: { ...parsed.data, authorName: memberName(req), authorRole: req.user.role } } },
+      { new: true }
+    ).lean();
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    res.status(201).json({ comments: post.comments });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/community/posts/:id/report', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        reason: z.string().trim().min(3).max(500),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Please provide a reason for reporting' });
+    const post = await CommunityPost.findByIdAndUpdate(
+      req.params.id,
+      { $push: { reports: { ...parsed.data, reportedByName: memberName(req) } } },
+      { new: true }
+    ).lean();
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    res.status(201).json({ reported: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/notifications', async (req, res, next) => {
+  try {
+    const filter = req.query.role ? { audienceRole: { $in: ['all', String(req.query.role)] } } : {};
+    const items = await NotificationItem.find(filter).sort({ createdAt: -1 }).limit(30).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --- ADMIN & SUPER ADMIN ENDPOINTS ---
+const staffRoles = ['admin', 'super_admin', 'editor'];
+
+app.get('/api/admin/overview', requireAuth, requireRole(...staffRoles), async (_req, res, next) => {
+  try {
+    const [
+      usersCount,
+      articlesCount,
+      publishedArticlesCount,
+      pendingPostsCount,
+      videosCount,
+      opportunitiesCount,
+      journalsCount,
+      liveSessionsCount,
+      contestsCount,
+    ] = await Promise.all([
+      User.countDocuments(),
+      Article.countDocuments(),
+      Article.countDocuments({ status: 'published' }),
+      CommunityPost.countDocuments({ moderationStatus: 'pending' }),
+      ShortVideo.countDocuments(),
+      Opportunity.countDocuments(),
+      JournalEntry.countDocuments(),
+      LiveSession.countDocuments(),
+      Contest.countDocuments(),
+    ]);
+    res.json({
+      counts: {
+        users: usersCount,
+        articles: articlesCount,
+        publishedArticles: publishedArticlesCount,
+        pendingPosts: pendingPostsCount,
+        videos: videosCount,
+        opportunities: opportunitiesCount,
+        journals: journalsCount,
+        liveSessions: liveSessionsCount,
+        contests: contestsCount,
+      },
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/admin/users', requireAuth, requireRole('admin', 'super_admin'), async (_req, res, next) => {
+  try {
+    const items = await User.find()
+      .select('_id name email role active emailVerified profileVerified institution district qualifications lastLoginAt createdAt')
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/users', requireAuth, requireRole('super_admin'), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(2).max(120),
+        email: z.string().email().max(254),
+        password: z.string().min(10).max(200),
+        role: z.enum(ACCOUNT_ROLES),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid user creation data', details: parsed.error.issues });
+    const email = parsed.data.email.toLowerCase();
+    if (await User.exists({ email })) return res.status(409).json({ error: 'Email already exists' });
+    const created = await User.create({
+      name: parsed.data.name,
+      email,
+      passwordHash: await bcrypt.hash(parsed.data.password, 12),
+      role: parsed.data.role,
+      active: true,
+      emailVerified: true,
+      profileVerified: true,
+    });
+    await recordAudit(req, 'SUPER_ADMIN_CREATE_USER', 'User', created._id, `Created ${email} with role ${created.role}`);
+    res.status(201).json({ user: { id: String(created._id), name: created.name, email: created.email, role: created.role } });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.patch('/api/admin/users/:id', requireAuth, requireRole('admin', 'super_admin'), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        role: z.enum(ACCOUNT_ROLES).optional(),
+        active: z.boolean().optional(),
+        profileVerified: z.boolean().optional(),
+        emailVerified: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid user update fields' });
+    if ((parsed.data.role === 'super_admin' || parsed.data.role === 'admin') && req.user.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only Super Admin can assign Admin or Super Admin roles' });
+    }
+    const updated = await User.findByIdAndUpdate(req.params.id, parsed.data, { new: true }).select(
+      '_id name email role active emailVerified profileVerified'
+    );
+    if (!updated) return res.status(404).json({ error: 'User not found' });
+    await recordAudit(req, 'ADMIN_UPDATE_USER', 'User', updated._id, JSON.stringify(parsed.data));
+    res.json({ user: updated });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/admin/articles', requireAuth, requireRole(...staffRoles), async (_req, res, next) => {
+  try {
+    const items = await Article.find()
+      .select('-fullText')
+      .populate('issue', 'title magazine volume issueNumber year')
+      .sort({ updatedAt: -1 })
+      .limit(200)
+      .lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const articleSchema = z.object({
+  title: z.string().trim().min(4).max(300),
+  slug: z.string().trim().min(3).max(180).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  category: z.string().max(100).optional().default('Science'),
+  abstract: z.string().trim().min(20).max(10000),
+  authors: z
+    .array(
+      z.object({
+        name: z.string().trim().min(2).max(120),
+        affiliation: z.string().max(250).optional().default(''),
+        email: z.union([z.string().email(), z.literal('')]).optional().default(''),
+      })
+    )
+    .min(1)
+    .max(30),
+  keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional().default([]),
+  issue: z.string().regex(/^[a-f\d]{24}$/i).optional().nullable(),
+  publishedAt: z.string().optional().nullable(),
+  pdfUrl: z.string().max(500).optional().or(z.literal('')).nullable(),
+  doi: z.string().max(200).optional().or(z.literal('')),
+  license: z.string().max(200).optional().or(z.literal('')),
+  references: z.array(z.string().max(1000)).max(300).optional().default([]),
+  fullText: z.string().max(1000000).optional().default(''),
+  status: z.enum(['draft', 'published', 'archived']).optional().default('draft'),
+});
+
+app.post('/api/admin/articles', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'abstract', 'fullText']), async (req, res, next) => {
+  try {
+    const parsed = articleSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid article data', details: parsed.error.issues });
+    if (await Article.exists({ slug: parsed.data.slug })) return res.status(409).json({ error: 'Slug already exists' });
+    const data = {
+      ...parsed.data,
+      issue: parsed.data.issue || null,
+      publishedAt: parsed.data.status === 'published' ? (parsed.data.publishedAt ? new Date(parsed.data.publishedAt) : new Date()) : null,
+      createdBy: req.user._id,
+    };
+    const article = await Article.create(data);
+    await recordAudit(req, 'CREATE_ARTICLE', 'Article', article._id, article.title);
+    res.status(201).json({ article: await Article.findById(article._id).select('-fullText').lean() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const objectId = z.string().regex(/^[a-f\d]{24}$/i);
+app.patch('/api/admin/articles/:id', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'abstract', 'fullText']), async (req, res, next) => {
+  try {
+    if (!objectId.safeParse(req.params.id).success) return res.status(400).json({ error: 'Invalid article id' });
+    const parsed = articleSchema.partial().safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid article data', details: parsed.error.issues });
+    const data = { ...parsed.data };
+    if (data.status === 'published' && !data.publishedAt) data.publishedAt = new Date();
+    if (data.issue === '') data.issue = null;
+    const article = await Article.findByIdAndUpdate(req.params.id, data, { new: true, runValidators: true })
+      .select('-fullText')
+      .lean();
+    if (!article) return res.status(404).json({ error: 'Article not found' });
+    await recordAudit(req, 'UPDATE_ARTICLE', 'Article', article._id, `status=${article.status}`);
+    res.json({ article });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.delete('/api/admin/articles/:id', requireAuth, requireRole('admin', 'super_admin'), async (req, res, next) => {
+  try {
+    if (!objectId.safeParse(req.params.id).success) return res.status(400).json({ error: 'Invalid article id' });
+    const item = await Article.findByIdAndDelete(req.params.id);
+    if (!item) return res.status(404).json({ error: 'Article not found' });
+    await recordAudit(req, 'DELETE_ARTICLE', 'Article', req.params.id, item.title);
+    res.status(204).end();
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/issues', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'description']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().min(3).max(240),
+        magazine: z.string().max(120).optional().default('TNSF E-Journal'),
+        volume: z.number().int().min(1),
+        issueNumber: z.number().int().min(1),
+        year: z.number().int().min(1900).max(2200),
+        publishedAt: z.string().optional().nullable(),
+        coverImageUrl: z.string().max(500).optional().or(z.literal('')),
+        pdfUrl: z.string().max(500).optional().or(z.literal('')),
+        description: z.string().max(3000).optional(),
+        status: z.enum(['draft', 'published', 'archived']).optional().default('published'),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid issue data', details: parsed.error.issues });
+    const issue = await Issue.create({
+      ...parsed.data,
+      publishedAt: parsed.data.publishedAt ? new Date(parsed.data.publishedAt) : new Date(),
+    });
+    await recordAudit(req, 'CREATE_ISSUE', 'Issue', issue._id, issue.title);
+    res.status(201).json({ issue });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/admin/community/posts', requireAuth, requireRole(...staffRoles), async (_req, res, next) => {
+  try {
+    const items = await CommunityPost.find().sort({ createdAt: -1 }).limit(200).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.patch('/api/admin/community/posts/:id/moderate', requireAuth, requireRole(...staffRoles), async (req, res, next) => {
+  try {
+    const status = req.body?.moderationStatus;
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid moderation status' });
+    }
+    const post = await CommunityPost.findByIdAndUpdate(req.params.id, { moderationStatus: status }, { new: true }).lean();
+    if (!post) return res.status(404).json({ error: 'Post not found' });
+    await recordAudit(req, 'MODERATE_POST', 'CommunityPost', post._id, `status=${status}`);
+    res.json({ post });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/admin/videos', requireAuth, requireRole(...staffRoles), async (_req, res, next) => {
+  try {
+    const items = await ShortVideo.find().sort({ createdAt: -1 }).limit(200).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.patch('/api/admin/videos/:id/moderate', requireAuth, requireRole(...staffRoles), async (req, res, next) => {
+  try {
+    const status = req.body?.moderationStatus;
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid video moderation status' });
+    }
+    const video = await ShortVideo.findByIdAndUpdate(req.params.id, { moderationStatus: status }, { new: true }).lean();
+    if (!video) return res.status(404).json({ error: 'Video not found' });
+    await recordAudit(req, 'MODERATE_VIDEO', 'ShortVideo', video._id, `status=${status}`);
+    res.json({ video });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/contests', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'rules']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(220),
+        category: z.string().max(100).optional().default('Science Experiments'),
+        rules: z.string().trim().min(5).max(4000),
+        deadline: z.string(),
+        status: z.enum(['open', 'judging', 'completed']).optional().default('open'),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid contest details', details: parsed.error.issues });
+    const contest = await Contest.create({ ...parsed.data, deadline: new Date(parsed.data.deadline) });
+    await recordAudit(req, 'CREATE_CONTEST', 'Contest', contest._id, contest.title);
+    res.status(201).json({ contest });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.patch('/api/admin/contests/:id/judge', requireAuth, requireRole(...staffRoles), async (req, res, next) => {
+  try {
+    const status = req.body?.status || 'completed';
+    const winnerSubmissionId = req.body?.winnerSubmissionId || null;
+    const contest = await Contest.findByIdAndUpdate(
+      req.params.id,
+      { status, winnerSubmissionId },
+      { new: true }
+    ).lean();
+    if (!contest) return res.status(404).json({ error: 'Contest not found' });
+    await recordAudit(req, 'JUDGE_CONTEST', 'Contest', contest._id, `status=${status}`);
+    res.json({ contest });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/science-feed', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'summary']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(4).max(300),
+        summary: z.string().trim().min(10).max(3000),
+        category: z.string().max(100).default('Research'),
+        publisher: z.string().trim().min(2).max(180),
+        sourceUrl: z.string().url().max(500),
+        publishedAt: z.string().optional(),
+        trending: z.boolean().optional().default(false),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid science item', details: parsed.error.issues });
+    const item = await ScienceItem.create({
+      ...parsed.data,
+      publishedAt: parsed.data.publishedAt ? new Date(parsed.data.publishedAt) : new Date(),
+      isSampleData: false,
+    });
+    res.status(201).json({ item });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/opportunities', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'summary', 'eligibility']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(4).max(260),
+        organization: z.string().trim().min(2).max(200),
+        type: z.string().max(100).default('Government Exam'),
+        eligibility: z.string().trim().min(3).max(1000),
+        deadline: z.string(),
+        location: z.string().max(160).optional().default('India'),
+        applyUrl: z.string().url().max(500),
+        summary: z.string().max(2000).optional().default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid opportunity payload', details: parsed.error.issues });
+    const item = await Opportunity.create({ ...parsed.data, deadline: new Date(parsed.data.deadline), isSampleData: false });
+    res.status(201).json({ item });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/journals', requireAuth, requireRole(...staffRoles), moderateFields(['description']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        name: z.string().trim().min(3).max(240),
+        publisher: z.string().trim().min(2).max(200),
+        scope: z.string().max(100).default('Open-Access'),
+        discipline: z.string().max(120).optional().default('Multidisciplinary Science'),
+        issn: z.string().max(50).optional().default(''),
+        accessType: z.string().max(100).optional().default('Open Access'),
+        url: z.string().url().max(500),
+        description: z.string().max(1500).optional().default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid journal entry', details: parsed.error.issues });
+    const item = await JournalEntry.create(parsed.data);
+    res.status(201).json({ item });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/live-sessions', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'description']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(4).max(240),
+        speaker: z.string().trim().min(2).max(160),
+        sessionType: z.string().max(100).optional().default('Live Webinar'),
+        scheduledAt: z.string(),
+        streamUrl: z.string().max(500).optional().default(''),
+        recordingUrl: z.string().max(500).optional().default(''),
+        description: z.string().max(2000).optional().default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid live session payload', details: parsed.error.issues });
+    const session = await LiveSession.create({ ...parsed.data, scheduledAt: new Date(parsed.data.scheduledAt) });
+    res.status(201).json({ session });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/admin/notifications', requireAuth, requireRole(...staffRoles), moderateFields(['title', 'message']), async (req, res, next) => {
+  try {
+    const parsed = z
+      .object({
+        title: z.string().trim().min(3).max(200),
+        message: z.string().trim().min(4).max(1500),
+        audienceRole: z.string().max(60).optional().default('all'),
+        category: z.string().max(60).optional().default('announcement'),
+        linkUrl: z.string().max(500).optional().default(''),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid notification payload', details: parsed.error.issues });
+    const item = await NotificationItem.create(parsed.data);
+    await recordAudit(req, 'CREATE_NOTIFICATION', 'NotificationItem', item._id, item.title);
+    res.status(201).json({ item });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.get('/api/admin/audit-logs', requireAuth, requireRole('super_admin', 'admin'), async (_req, res, next) => {
+  try {
+    const items = await AuditLog.find().sort({ createdAt: -1 }).limit(150).lean();
+    res.json({ items });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/screening/check', requireAuth, requireRole(...staffRoles), rateLimit({windowMs:60000,limit:5}), async (req, res, next) => {
+  try {
+    const parsed = z.object({
+      text: z.string().trim().min(1).max(1000000).optional(),
+      articleId: objectId.optional(),
+      useQuetext: z.boolean().default(false),
+    }).refine(data => Boolean(data.text) !== Boolean(data.articleId)).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Choose a saved article or enter manuscript text (up to 1,000,000 characters).' });
+    const { articleId, useQuetext } = parsed.data;
+    let text = parsed.data.text;
+    const filter = { status: 'published' };
+    if (articleId) {
+      const article = await Article.findById(articleId).select('abstract +fullText').lean();
+      if (!article) return res.status(404).json({ error: 'Article no longer exists.' });
+      text = article.fullText?.trim() || article.abstract;
+      filter._id = { $ne: article._id };
+    }
+    const screening = createScreening(text);
+    if (screening.eligible) {
+      const cursor = Article.find(filter).select('title slug abstract +fullText')
+        .sort({ publishedAt: -1, _id: -1 }).limit(5000).lean().cursor({ batchSize: 10 });
+      for await (const source of cursor) screening.compare(source);
+    }
+    const result = screening.report();
+    if (useQuetext && result.eligible) {
+      result.quetext = await scanQuetext({ owner: String(req.user._id), title: 'Editorial screening', text });
+    }
+    res.json(result);
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.use((_req, res) => res.status(404).json({ error: 'Route not found' }));
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof multer.MulterError) {
+    const tooLarge = err.code === 'LIMIT_FILE_SIZE';
+    return res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? 'Video exceeds the 25 MB limit.' : err.message });
+  }
+  if (err?.code === 11000 && err.keyPattern?.submissionKey) return res.status(409).json({ error: 'This content was already submitted.' });
+  if (err?.code === 11000) return res.status(409).json({ error: 'A record with that unique value already exists' });
+  if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Request body must be valid JSON' });
+  if (err?.name === 'CastError') return res.status(400).json({ error: `Invalid value for ${err.path || 'request parameter'}` });
+  if (err?.name === 'ValidationError') {
+    return res.status(400).json({ error: 'Invalid data', details: Object.values(err.errors || {}).map((item) => item.message) });
+  }
+  if (err?.message === 'Origin not allowed by CORS') return res.status(403).json({ error: err.message });
+  if (err?.message === 'Unsupported file type') return res.status(400).json({ error: err.message });
+  console.error(err);
+  res.status(500).json({
+    error: config.nodeEnv === 'production' ? 'Internal server error' : err.message || 'Internal server error',
+  });
+});
+
+async function startServer() {
+  if (config.mongoUri) {
+    try {
+      await mongoose.connect(config.mongoUri);
+      console.log('MongoDB connected');
+    } catch (err) {
+      console.error('Failed to connect to MongoDB:', err.message);
+      process.exit(1);
+    }
+  } else {
+    console.warn('[server] Starting without MONGODB_URI; database endpoints require MONGODB_URI.');
+  }
+
+  const server = app.listen(config.port, () => console.log(`API listening on ${config.port}`));
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${config.port} is already in use. Stop the other process or set PORT to a different value.`);
+    } else {
+      console.error('Server error:', err);
+    }
+    process.exit(1);
+  });
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, async () => {
+      console.log(`Received ${signal}, shutting down...`);
+      server.close(async () => {
+        if (mongoose.connection.readyState === 1) await mongoose.disconnect();
+        process.exit(0);
+      });
+    });
+  }
+}
+
+if (process.env.SKIP_SERVER_LISTEN !== 'true') {
+  await startServer();
+}
+
+export default app;
